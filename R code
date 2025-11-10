@@ -1,0 +1,308 @@
+#NOTE: these analyses require a lot of memory and therefore take a long time, it is therefore advised to use a HPC in order to efficiently run them
+
+######### Required packages #########
+
+library(readxl)     #to read Excel files
+library(dplyr)      #to do data wrangling
+library(stringr)    #to do data wrangling
+library(tibble)     #to do data wrangling
+library(rotl)       #to match species names to Open Tree Taxonomy
+library(ape)        #to do phylogenetic analysis
+library(phytools)   #to do phylogenetic analysis
+library(brms)       #to do Bayesian analysis
+library(readr)      #to read delimited file into tibble
+library(tidybayes)  #to visualise Bayesian results
+library(ggplot2)    #to do data visualisation
+library(factoextra) #to visualise the PCA
+
+########################################## DATA PREPARATION #######################################################
+
+data.dir <- ""    #add working directory here
+output.dir <- ""  #add output directory here
+
+#read trait data
+Arthropoda_traits <- read_xlsx(paste0(data.dir,"Trait data syndromes.xlsx")) %>%
+                        mutate(Species = str_to_lower(str_trim(str_replace_all(Species, "_", " ")))) %>%
+                        mutate(Species = str_replace(Species, "_", " "))
+
+#construct phylogenetic tree
+species_list <- Arthropoda_traits %>% 
+                  pull(Species)
+
+resolved_names <- tnrs_match_names(species_list, 
+                                   context_name = "Arthropods", 
+                                   do_approximate_matching = FALSE, 
+                                   include_suppressed = FALSE
+                                   ) %>%
+                                   rename(Species=search_string) # changes name in order to match with trait data
+
+missing_species <- filter(resolved_names, is.na(ott_id))
+summary(factor(missing_species$Species)) #list of species that could not be matched to Open Tree Taxonomy
+
+omitted_species <- resolved_names %>%
+                      filter(flags %in% c(
+                        "incertae_sedis",
+                        "incertae_sedis_inherited",
+                        "extinct_inherited, incertae_sedis"
+                      ))
+summary(factor(omitted_species$Species)) #list of omitted species due to incertae sedis
+
+resolved_names_clean <- resolved_names %>%
+                          filter(!flags %in% c(
+                            "incertae_sedis",
+                            "incertae_sedis_inherited",
+                            "extinct_inherited, incertae_sedis",
+                            "infraspecific",
+                            "extinct, incertae_sedis"
+                          )) %>%
+                          filter(!is.na(ott_id))
+
+Arthropoda_tree <- tol_induced_subtree(
+                      ott_ids = unique(resolved_names_clean$ott_id),
+                      label_format="id"
+                      )
+
+Arthropoda_tree_lengths <- compute.brlen(Arthropoda_tree, method = "Grafen")
+
+#add the "ott_id" column to the dataset to correctly link the phylogenetic tree to the dataset in the analyses
+Arthropoda_traits <- left_join(Arthropoda_traits, resolved_names_clean, by = "Species") %>%
+                      filter(!is.na(ott_id)) %>%
+                      mutate(ott_id = paste0("ott", ott_id)) %>%
+                      column_to_rownames("ott_id")
+
+#order of dataset need to match tree in order to customize tree later on
+Arthropoda_traits <- Arthropoda_traits[match(Arthropoda_tree_lengths$tip.label, rownames(Arthropoda_traits)), ]
+Arthropoda_traits_ordered <- Arthropoda_traits %>% rownames_to_column("ott_id")
+
+########################################## PHYLOGENETIC SIGNALS #####################################################
+
+#select traits for which to calculate the phylogenetic signal
+signal_traits <- c(
+                    "Body_size",
+                    "Fecundity",
+                    "Development_time",
+                    "Voltinism_max",
+                    "Dispersal_ability",
+                    "Thermal_mean",
+                    "Thermal_range"
+                  )
+
+#initialize results
+results_signals <- data.frame(Trait = character(), Lambda = numeric(), stringsAsFactors = FALSE)
+
+#loop over traits
+for(trait in signal_traits){
+  trait_vector <- Arthropoda_traits[[trait]]
+  names(trait_vector) <- rownames(Arthropoda_traits)
+  
+  signal <- phylosig(Arthropoda_tree_lengths, trait_vector, method="lambda")
+  
+  results_signals <- rbind(results_signals, data.frame(Trait = trait, Lambda = signal$lambda))
+}
+
+#save results
+write.csv(results_signals, file = paste0(output.dir, "phylogenetic_signals.csv"), row.names = FALSE)
+
+########################################## BAYESIAN GENERALIZED MIXED MODELS ########################################
+
+#Note: the following code covers all data, to analyse orders separately you have to filter both the trait dataset and the phylogenetic tree
+#Example: 
+#Coleoptera_traits <- Arthropoda_traits_ordered %>% filter(Order == "Coleoptera")
+#Coleoptera_tree <-  keep.tip(Arthropoda_tree_lengths, Coleoptera_traits$ott_id)
+
+#compute phylogenetic covariance matrix
+A <- ape::vcv.phylo(Arthropoda_tree_lengths)
+
+#log-transform continuous traits
+traits_to_log <- c("Body_size", 
+                   "Fecundity", 
+                   "Development_time"
+                   )
+Arthropoda_traits <- Arthropoda_traits %>%
+  mutate(across(all_of(traits_to_log), log, .names = "{.col}"))
+
+#define the dependent traits and the predictor
+dependent_traits <- c(
+                    #"Body_size",
+                    "Fecundity",
+                    "Development_time",
+                    "Voltinism_max",
+                    "Dispersal_ability",
+                    "Thermal_mean",
+                    "Thermal_range"
+                    )
+
+predictor <- "Body_size"
+
+#loop model across all dependent traits
+
+for (trait in dependent_traits) {
+  
+  #family based on identity of independent trait
+  if (trait == "Dispersal") {
+    family <- zero_one_inflated_beta(link = "cloglog")
+  } else if (trait %in% c("Voltinism_max")) {
+    family <- poisson(link = "log")
+  } else {
+    family <- gaussian
+  }
+  
+  # skip if dependent trait is the same as predictor
+  if (trait == predictor) next
+  
+  #phylogenetically corrected brms model
+  model <- brm(
+    formula = as.formula(paste(trait, "~", predictor,"+(1|gr(ott_id, cov = A))")),
+    data = Arthropoda_traits,
+    data2= list(A=A),
+    family = family,
+    chains = 4,
+    cores = 16,
+    iter = 4000,
+    control = list(adapt_delta = 0.95)
+  )
+  
+  #extract and save results
+  draws_model <- model %>%
+    spread_draws(b_Intercept, !!as.name(paste0("b_",predictor)))
+  
+  summarised_draws <- draws_model %>%
+    summarise_draws()
+  
+  write.csv(draws_model, file = paste0(output.dir, "draws/Corrected_draws_", trait, "_", predictor, ".csv"))
+  write.csv(summarised_draws, file = paste0(output.dir, "correlation coefficients/", trait, "_vs_", predictor, "_corrected.csv"))
+}
+
+#model validation
+list_model_parameters <- list.files(path = paste0(output.dir,"correlation coefficients/"),
+                                    recursive = TRUE,
+                                    pattern = "\\.csv$",
+                                    full.names = TRUE)
+
+results_models_rough <- read_delim(list_model_parameters, id = "file_name", delim = ",") %>% 
+  mutate(dependent = str_extract(basename(file_name), "^.+(?=_vs)"))
+
+results_models_clean <- results_models_rough %>%
+  select(-file_name, -...1) %>%
+  filter(variable != "b_Intercept") %>%
+  rename(independent=variable) %>%
+  select(dependent, everything()) %>%
+  mutate_at(vars(mean, median, sd, mad, q5, q95), ~ round(., 3)) %>%
+  filter(rhat <= 1.1)
+
+#visualisation of results
+list_of_draws <- list.files(path = paste0(output.dir,"Corrected draws/"),
+                            recursive = TRUE,
+                            pattern = "\\.csv$",
+                            full.names = TRUE)
+
+create_posterior_plot <- function(file_name) {
+  draws <- read.csv(file_name, header = TRUE)
+  
+  draws <- draws %>%
+    dplyr::select(last_col = last(colnames(.))) %>%
+    rename(variable = last_col)
+  
+  ggplot(draws, aes(x = variable, y = ..count.. + 1, fill = ..x..)) +
+    geom_histogram() +
+    scale_fill_gradient2(name = "val", low = "darkred", high = "darkblue") +
+    geom_vline(xintercept = 0, lty = 2, size = 0.4, col = "black") +
+    theme(axis.title = element_blank(),
+          legend.position = "none",
+          axis.text.x=element_text(size = 8),
+          axis.text.y=element_blank(),
+          axis.ticks.y=element_blank(),
+          panel.border = element_blank(),
+          panel.grid.major = element_blank(),
+          panel.grid.minor = element_blank())
+}
+
+grob_list <- lapply(list_of_draws, create_posterior_plot)
+
+#create individual plot objects p1, p2, p3, etc.
+for (i in 1:72) {
+  assign(paste0("p", i), grob_list[[i]])
+}
+
+plot_grid(
+  NULL, p1, p2, p3, p4, p5, p6, p7, p8, 
+  p9, NULL, p10, p11, p12, p13, p14, p15, p16, 
+  p17, p18, NULL, p19, p20, p21, p22, p23, p24, 
+  p25, p26, p27, NULL, p28, p29, p30, p31, p32, 
+  p33, p34, p35, p36, NULL, p37, p38, p39, p40, 
+  p41, p42, p43, p44, p45, NULL, p46, p47, p48, 
+  p49, p50, p51, p52, p53, p54, NULL, p55, p56, 
+  p57, p58, p59, p60, p61, p62, p63, NULL, p64,
+  p65, p66, p67, p68, p69, p70, p71, p72, NULL,
+  ncol = 9)
+
+########################################## PHYLOGENETIC PCA ########################################################
+
+#select only species for which data is available on all traits
+Arthropoda_traits_complete <- Arthropoda_traits_ordered %>%
+                                filter(Order != "Hemiptera") %>%
+                                filter(Order != "Hymenoptera") %>%
+                                na.omit()
+
+#modify phylogenetic tree to include only these species
+tree_PCA <- keep.tip(Arthropoda_tree_lengths, Arthropoda_traits_complete$ott_id)
+
+#select traits to assess
+rownames(Arthropoda_traits_complete) <- NULL
+Arthropoda_traits_PCA <- Arthropoda_traits_complete %>% 
+                          column_to_rownames(var="ott_id") %>%
+                          select(
+                            Body_size,
+                            Fecundity,
+                            Development_time,
+                            Voltinism_max,
+                            Dispersal_ability,
+                            Thermal_mean,
+                            Thermal_range
+                          )
+                         
+#calculate principal components  
+phyl_pca <- phyl.pca(tree_PCA, Arthropoda_traits_PCA, method = "lambda", mode = "corr")
+print(phyl_pca)
+summary(phyl_pca)
+obj <- as.princomp(phyl_pca)
+summary(obj)
+obj$loadings[, 1:4]
+
+#calculate how much of the variation is explained by the PC's
+explained_var <- round(100 * (obj$sdev^2) / sum(obj$sdev^2), 1)  # Calculate explained variance
+
+#visualisation
+PCA1 <- fviz_pca_biplot(obj,
+                        axes = c(1,2),
+                        labelsize = 5,
+                        repel = TRUE,
+                        geom = "point",
+                        pointsize=2.5,
+                        col.var = "black",
+                        habillage = Arthropoda_traits_complete$Order,
+                        addEllipses = TRUE,
+                        mean.point = FALSE,
+                        ellipse.level = 0.95,
+                        ggtheme = theme_minimal()) +
+  scale_color_manual(values = c("Araneae" = "orange", 
+                                "Lepidoptera" = "lightblue", 
+                                "Coleoptera" = "darkgreen",
+                                "Odonata" = "red")) +
+  scale_shape_manual(values = c("Araneae" = 16,
+                                "Coleoptera" = 17,  
+                                "Odonata" = 18,
+                                "Lepidoptera"=15)) +  
+  ggtitle("Phylogenetic PCA arthropod traits") +
+  xlab(paste0("PC1 (", explained_var[1], "% variance)")) +
+  ylab(paste0("PC2 (", explained_var[2], "% variance)")) +
+  theme(
+    axis.text.x = element_text(size = 13),
+    axis.title.x = element_text(size = 15, margin = margin(t=20)),
+    axis.text.y = element_text(size = 13),
+    axis.title.y = element_text(size = 15, margin = margin(r=20)),
+    legend.key.size = unit(1, "cm"),    
+    legend.title = element_text(size = 14),
+    legend.text = element_text(size = 14))
+
+PCA1
